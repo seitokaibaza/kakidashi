@@ -1,0 +1,330 @@
+
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>学校祭バザー orders 書き出しツール</title>
+  <style>
+    :root{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#111;background:#f6f7fb;}
+    body{margin:0;padding:24px;}
+    .wrap{max-width:980px;margin:0 auto;}
+    .card{background:#fff;border:1px solid #ddd;border-radius:14px;padding:18px;margin:14px 0;box-shadow:0 2px 10px rgba(0,0,0,.04);}
+    h1{font-size:24px;margin:0 0 10px;}
+    h2{font-size:18px;margin:0 0 10px;}
+    p{line-height:1.7;margin:8px 0;}
+    textarea{width:100%;min-height:170px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;box-sizing:border-box;border:1px solid #bbb;border-radius:10px;padding:12px;background:#fbfbfb;}
+    button{border:0;border-radius:999px;padding:10px 16px;margin:6px 6px 6px 0;font-weight:700;cursor:pointer;background:#0b66c3;color:#fff;}
+    button.secondary{background:#555;}
+    button.danger{background:#b00020;}
+    button:disabled{opacity:.45;cursor:not-allowed;}
+    code{background:#f0f2f5;border-radius:6px;padding:2px 5px;}
+    .status{white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#111;color:#e8ffe8;border-radius:10px;padding:12px;min-height:90px;overflow:auto;}
+    .ok{color:#0a7d22;font-weight:700;}
+    .warn{color:#b55b00;font-weight:700;}
+    .bad{color:#b00020;font-weight:700;}
+    table{border-collapse:collapse;width:100%;font-size:13px;}
+    th,td{border:1px solid #ddd;padding:6px;text-align:left;vertical-align:top;}
+    th{background:#f0f2f5;}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>学校祭バザー orders 書き出しツール</h1>
+    <p><span class="warn">このページは復旧用です。</span>Firestore の <code>orders</code> を読むだけで、注文データの変更・削除・メール送信はしません。</p>
+    <p>まず既存サイトの <code>firebaseConfig</code> を貼り付けて保存し、Googleログイン後に <code>orders.json</code> をダウンロードします。</p>
+  </div>
+
+  <div class="card">
+    <h2>1. firebaseConfig</h2>
+    <p>既存HTMLにある <code>const firebaseConfig = { ... };</code> の <code>{ ... }</code> 部分だけ、または <code>const firebaseConfig = ...</code> ごと貼れます。</p>
+    <textarea id="configText" spellcheck="false">{
+  apiKey: "ここに既存HTMLの apiKey",
+  authDomain: "west-school-app.firebaseapp.com",
+  projectId: "west-school-app",
+  storageBucket: "west-school-app.appspot.com",
+  messagingSenderId: "ここに既存HTMLの messagingSenderId",
+  appId: "ここに既存HTMLの appId"
+}</textarea>
+    <div>
+      <button id="saveConfigBtn">firebaseConfigを保存</button>
+      <button id="clearConfigBtn" class="secondary">保存設定を消す</button>
+    </div>
+    <p id="configState"></p>
+  </div>
+
+  <div class="card">
+    <h2>2. ログイン・取得</h2>
+    <button id="loginBtn" disabled>Googleでログイン</button>
+    <button id="logoutBtn" class="secondary" disabled>ログアウト</button>
+    <button id="testBtn" disabled>ordersを5件だけテスト取得</button>
+    <button id="loadBtn" disabled>ordersを全部取得</button>
+    <button id="downloadJsonBtn" disabled>orders.jsonをダウンロード</button>
+    <button id="downloadCsvBtn" disabled>orders_flat.csvをダウンロード</button>
+    <p id="userState">未ログイン</p>
+  </div>
+
+  <div class="card">
+    <h2>ログ</h2>
+    <div id="status" class="status">待機中...</div>
+  </div>
+
+  <div class="card">
+    <h2>取得プレビュー</h2>
+    <div id="preview">まだ取得していません。</div>
+  </div>
+</div>
+
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+<script>
+(function(){
+  'use strict';
+
+  var app = null;
+  var auth = null;
+  var db = null;
+  var loadedOrders = [];
+
+  var configText = document.getElementById('configText');
+  var configState = document.getElementById('configState');
+  var userState = document.getElementById('userState');
+  var statusBox = document.getElementById('status');
+  var preview = document.getElementById('preview');
+
+  var saveConfigBtn = document.getElementById('saveConfigBtn');
+  var clearConfigBtn = document.getElementById('clearConfigBtn');
+  var loginBtn = document.getElementById('loginBtn');
+  var logoutBtn = document.getElementById('logoutBtn');
+  var testBtn = document.getElementById('testBtn');
+  var loadBtn = document.getElementById('loadBtn');
+  var downloadJsonBtn = document.getElementById('downloadJsonBtn');
+  var downloadCsvBtn = document.getElementById('downloadCsvBtn');
+
+  function log(msg){
+    var now = new Date().toLocaleString('ja-JP');
+    statusBox.textContent += '\n[' + now + '] ' + msg;
+    statusBox.scrollTop = statusBox.scrollHeight;
+  }
+
+  function setStatus(msg){
+    statusBox.textContent = msg;
+  }
+
+  function parseConfig(text){
+    var t = String(text || '').trim();
+    if (!t) throw new Error('firebaseConfigが空です。');
+    t = t.replace(/^const\s+firebaseConfig\s*=\s*/,'').replace(/^var\s+firebaseConfig\s*=\s*/,'').replace(/^let\s+firebaseConfig\s*=\s*/,'').trim();
+    if (t.endsWith(';')) t = t.slice(0, -1).trim();
+    var obj = Function('"use strict"; return (' + t + ');')();
+    if (!obj || typeof obj !== 'object') throw new Error('firebaseConfigをオブジェクトとして読めません。');
+    ['apiKey','authDomain','projectId','appId'].forEach(function(k){
+      if (!obj[k] || String(obj[k]).indexOf('ここに') !== -1) throw new Error(k + ' が未設定です。既存HTMLのfirebaseConfigを貼ってください。');
+    });
+    if (obj.projectId !== 'west-school-app') {
+      throw new Error('projectId が west-school-app ではありません。今の設定: ' + obj.projectId);
+    }
+    return obj;
+  }
+
+  function initFirebase(config){
+    if (app) {
+      try { firebase.app().delete(); } catch(e) {}
+      app = null; auth = null; db = null;
+    }
+    app = firebase.initializeApp(config);
+    auth = firebase.auth();
+    db = firebase.firestore();
+    auth.onAuthStateChanged(function(user){
+      if (user) {
+        userState.innerHTML = '<span class="ok">ログイン中</span>：' + escapeHtml(user.email || user.uid);
+        logoutBtn.disabled = false;
+        testBtn.disabled = false;
+        loadBtn.disabled = false;
+      } else {
+        userState.innerHTML = '<span class="warn">未ログイン</span>';
+        logoutBtn.disabled = true;
+        testBtn.disabled = true;
+        loadBtn.disabled = true;
+        downloadJsonBtn.disabled = true;
+        downloadCsvBtn.disabled = true;
+      }
+    });
+    loginBtn.disabled = false;
+    configState.innerHTML = '<span class="ok">firebaseConfig保存済み</span>：projectId=' + escapeHtml(config.projectId);
+    setStatus('firebaseConfigを読み込みました。次にGoogleログインしてください。');
+  }
+
+  function saveConfig(){
+    try {
+      var config = parseConfig(configText.value);
+      localStorage.setItem('bazaarOrdersExporterFirebaseConfig', configText.value);
+      initFirebase(config);
+    } catch (e) {
+      configState.innerHTML = '<span class="bad">設定エラー</span>：' + escapeHtml(e.message);
+      setStatus('設定エラー: ' + e.message);
+    }
+  }
+
+  function restoreConfig(){
+    var saved = localStorage.getItem('bazaarOrdersExporterFirebaseConfig');
+    if (saved) {
+      configText.value = saved;
+      try { initFirebase(parseConfig(saved)); } catch(e) { setStatus('保存済み設定の読み込み失敗: ' + e.message); }
+    }
+  }
+
+  function signIn(){
+    if (!auth) return alert('先にfirebaseConfigを保存してください。');
+    var provider = new firebase.auth.GoogleAuthProvider();
+    auth.signInWithPopup(provider).catch(function(e){
+      setStatus('ログイン失敗: ' + e.message + '\n\n※このHTMLをfile://で開いて失敗する場合は、Firebase Hosting上に置いて開いてください。');
+    });
+  }
+
+  function signOut(){
+    if (auth) auth.signOut();
+  }
+
+  function sanitize(value){
+    if (value === null || value === undefined) return value;
+    if (value instanceof Date) return value.toISOString();
+    if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') return value;
+    if (value && typeof value.toDate === 'function') return value.toDate().toISOString();
+    if (Array.isArray(value)) return value.map(sanitize);
+    if (typeof value === 'object') {
+      if (value.path && value.firestore) return value.path;
+      var out = {};
+      Object.keys(value).forEach(function(k){ out[k] = sanitize(value[k]); });
+      return out;
+    }
+    return String(value);
+  }
+
+  function orderToExport(doc){
+    var data = sanitize(doc.data());
+    data.__docId = doc.id;
+    data.__path = doc.ref.path;
+    return data;
+  }
+
+  function testLoad(){
+    if (!db) return alert('firebaseConfig未設定です。');
+    setStatus('ordersを5件だけ取得中...');
+    db.collection('orders').limit(5).get().then(function(snap){
+      var arr = [];
+      snap.forEach(function(doc){ arr.push(orderToExport(doc)); });
+      setStatus('テスト取得成功: ' + arr.length + '件');
+      renderPreview(arr);
+    }).catch(function(e){
+      setStatus('テスト取得失敗: ' + e.message + '\n\nFirestore rulesで管理者アカウントの読み取りが許可されているか確認してください。');
+    });
+  }
+
+  function loadAll(){
+    if (!db) return alert('firebaseConfig未設定です。');
+    loadedOrders = [];
+    downloadJsonBtn.disabled = true;
+    downloadCsvBtn.disabled = true;
+    setStatus('ordersを全部取得中... 件数が多いと少し待ちます。');
+    db.collection('orders').get().then(function(snap){
+      snap.forEach(function(doc){ loadedOrders.push(orderToExport(doc)); });
+      setStatus('全部取得成功: ' + loadedOrders.length + '件\n「orders.jsonをダウンロード」を押してください。');
+      downloadJsonBtn.disabled = loadedOrders.length === 0;
+      downloadCsvBtn.disabled = loadedOrders.length === 0;
+      renderPreview(loadedOrders.slice(0, 10));
+    }).catch(function(e){
+      setStatus('全部取得失敗: ' + e.message + '\n\nFirestore rulesで管理者アカウントの読み取りが許可されているか確認してください。');
+    });
+  }
+
+  function downloadJson(){
+    var payload = {
+      exportedAt: new Date().toISOString(),
+      projectId: 'west-school-app',
+      collection: 'orders',
+      count: loadedOrders.length,
+      orders: loadedOrders
+    };
+    downloadText('orders_' + timestampName() + '.json', JSON.stringify(payload, null, 2), 'application/json');
+  }
+
+  function downloadCsv(){
+    var rows = [];
+    rows.push(['docId','orderId','buyerEmail','buyerName','buyerGrade','buyerClass','buyerNumber','buyerCode','createdAt','total','itemName','qty','price','subtotal','saleDay','saleDayLabel','storeClass','storeName']);
+    loadedOrders.forEach(function(o){
+      var items = Array.isArray(o.items) ? o.items : [];
+      if (!items.length) {
+        rows.push([o.__docId,o.orderId,o.buyerEmail||o.buyer,o.buyerName||o.name,o.buyerGrade||o.grade,o.buyerClass||o.classNum||o.classNo,o.buyerNumber||o.number,o.buyerCode||o.studentCode,o.createdAt||o.orderedAt||o.orderDate,o.total,'','','','','','','','']);
+      } else {
+        items.forEach(function(item){
+          rows.push([o.__docId,o.orderId,o.buyerEmail||o.buyer,o.buyerName||o.name,o.buyerGrade||o.grade,o.buyerClass||o.classNum||o.classNo,o.buyerNumber||o.number,o.buyerCode||o.studentCode,o.createdAt||o.orderedAt||o.orderDate,o.total,item.name||item.productName,item.qty||item.quantity,item.price||item.unitPrice,item.subtotal,item.saleDay,item.saleDayLabel,item.storeClass,item.storeName]);
+        });
+      }
+    });
+    downloadText('orders_flat_' + timestampName() + '.csv', toCsv(rows), 'text/csv;charset=utf-8');
+  }
+
+  function toCsv(rows){
+    return '\ufeff' + rows.map(function(row){
+      return row.map(function(v){
+        var s = v === null || v === undefined ? '' : String(v);
+        return '"' + s.replace(/"/g,'""') + '"';
+      }).join(',');
+    }).join('\n');
+  }
+
+  function downloadText(filename, text, type){
+    var blob = new Blob([text], {type: type});
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 1000);
+  }
+
+  function renderPreview(arr){
+    if (!arr.length) { preview.textContent = '0件です。'; return; }
+    var html = '<table><thead><tr><th>docId</th><th>orderId</th><th>buyerEmail</th><th>total</th><th>items</th></tr></thead><tbody>';
+    arr.forEach(function(o){
+      html += '<tr><td>' + escapeHtml(o.__docId) + '</td><td>' + escapeHtml(o.orderId || '') + '</td><td>' + escapeHtml(o.buyerEmail || o.buyer || '') + '</td><td>' + escapeHtml(o.total || '') + '</td><td>' + escapeHtml(Array.isArray(o.items) ? o.items.length + '件' : '') + '</td></tr>';
+    });
+    html += '</tbody></table>';
+    preview.innerHTML = html;
+  }
+
+  function timestampName(){
+    var d = new Date();
+    function p(n){ return String(n).padStart(2,'0'); }
+    return d.getFullYear() + p(d.getMonth()+1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+
+  function escapeHtml(value){
+    return String(value === undefined || value === null ? '' : value)
+      .replace(/&/g,'&amp;')
+      .replace(/</g,'&lt;')
+      .replace(/>/g,'&gt;')
+      .replace(/"/g,'&quot;')
+      .replace(/'/g,'&#039;');
+  }
+
+  saveConfigBtn.addEventListener('click', saveConfig);
+  clearConfigBtn.addEventListener('click', function(){ localStorage.removeItem('bazaarOrdersExporterFirebaseConfig'); setStatus('保存設定を消しました。'); });
+  loginBtn.addEventListener('click', signIn);
+  logoutBtn.addEventListener('click', signOut);
+  testBtn.addEventListener('click', testLoad);
+  loadBtn.addEventListener('click', loadAll);
+  downloadJsonBtn.addEventListener('click', downloadJson);
+  downloadCsvBtn.addEventListener('click', downloadCsv);
+
+  setStatus('待機中。firebaseConfigを貼って保存してください。');
+  restoreConfig();
+})();
+</script>
+</body>
+</html>
